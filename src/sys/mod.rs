@@ -78,6 +78,24 @@ pub struct WalkReport {
     pub unreadable_paths: Vec<String>,
 }
 
+/// Filtered security summary of a recursive filesystem walk (SUID/SGID and world-writable
+/// entries only), avoiding retaining every regular file path in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityWalkReport {
+    /// Regular files with the SUID or SGID bit set, sorted by virtual path.
+    pub suid_sgid_files: Vec<WalkedFile>,
+    /// Regular files with the world-writable bit (`o+w`) set, sorted by virtual path.
+    pub world_writable_files: Vec<WalkedFile>,
+    /// World-writable directories lacking the sticky bit (`+t`), sorted by virtual path.
+    pub world_writable_dirs_no_sticky: Vec<WalkedFile>,
+    /// Virtual paths that could not be inspected due to permissions or I/O errors.
+    pub unreadable_paths: Vec<String>,
+    /// Total regular files inspected during the walk.
+    pub files_scanned: usize,
+    /// Total directories inspected during the walk.
+    pub dirs_scanned: usize,
+}
+
 /// Read-only abstraction over a Linux host filesystem or `--root` fixture tree.
 ///
 /// In `--root` mode every path is resolved inside the root directory, including the symlinks met
@@ -111,6 +129,36 @@ pub trait SystemView {
     /// Symlinks are never followed. Unreadable files or directories are recorded in
     /// [`WalkReport::unreadable_paths`] rather than silently discarded.
     fn walk_files(&self, roots: &[&str], skip_dirs: &[&str]) -> Result<WalkReport, SystemError>;
+
+    /// Walks `roots` (skipping `skip_dirs`) and returns only SUID/SGID and world-writable findings
+    /// plus entry counts. Implementations may cache this summary across checks within an audit.
+    fn walk_security_entries(
+        &self,
+        roots: &[&str],
+        skip_dirs: &[&str],
+    ) -> Result<SecurityWalkReport, SystemError> {
+        let walk = self.walk_files(roots, skip_dirs)?;
+        let mut summary = SecurityWalkReport {
+            unreadable_paths: walk.unreadable_paths,
+            files_scanned: walk.files.len(),
+            dirs_scanned: walk.dirs.len(),
+            ..SecurityWalkReport::default()
+        };
+        for file in walk.files {
+            if file.meta.is_suid() || file.meta.is_sgid() {
+                summary.suid_sgid_files.push(file.clone());
+            }
+            if file.meta.is_world_writable() {
+                summary.world_writable_files.push(file);
+            }
+        }
+        for dir in walk.dirs {
+            if dir.meta.is_world_writable() && !dir.meta.has_sticky_bit() {
+                summary.world_writable_dirs_no_sticky.push(dir);
+            }
+        }
+        Ok(summary)
+    }
 
     /// Returns the target kernel release string (e.g. `6.8.0-45-generic`).
     fn kernel_release(&self) -> Result<String, SystemError>;
