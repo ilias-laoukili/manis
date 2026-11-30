@@ -1136,7 +1136,7 @@ unreadable = true
         let view = RootFsSystemView::from_root(root.path()).expect("view");
         let report = view.walk_files(&["/"], &[]).expect("walk");
         assert_eq!(report.files.len(), 1);
-        assert!(report.unreadable_paths.is_empty());
+        assert_eq!(report.unreadable_paths, Vec::<String>::new());
     }
 
     #[test]
