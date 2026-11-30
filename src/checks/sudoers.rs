@@ -354,10 +354,12 @@ fn is_broad_root_target_rule(line: &str, ignore_users: &[String]) -> bool {
     let Some((lhs, rhs)) = line.split_once('=') else {
         return false;
     };
-    let Some(principal) = lhs.split_whitespace().next() else {
-        return false;
-    };
-    if ignore_users.iter().any(|u| u == principal) {
+    let users = extract_sudoers_user_list(lhs);
+    if users.is_empty()
+        || users
+            .iter()
+            .all(|principal| ignore_users.iter().any(|u| u == principal))
+    {
         return false;
     }
 
@@ -441,6 +443,37 @@ fn strip_sudo_tags(mut spec: &str) -> &str {
     }
 }
 
+/// Extracts the `User_List` from the left-hand side (`<User_List> <Host_List>`) of a sudoers
+/// rule, handling commas with or without surrounding whitespace (e.g. `root , alice ALL`) without
+/// consuming `Host_List` tokens.
+fn extract_sudoers_user_list(lhs: &str) -> Vec<&str> {
+    let tokens: Vec<&str> = lhs.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut users = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let tok = tokens[idx];
+        for part in tok.split(',').filter(|s| !s.is_empty()) {
+            users.push(part);
+        }
+        let continues = tok.ends_with(',')
+            || tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with(','));
+        if !continues || idx + 1 >= tokens.len() {
+            break;
+        }
+        idx += 1;
+        // Skip a standalone `,` token so the following user token is consumed on the next pass.
+        if tokens[idx] == "," && idx + 1 < tokens.len() {
+            idx += 1;
+        }
+    }
+    users
+}
+
 fn has_command_negation(line: &str) -> bool {
     if is_defaults_line(line) {
         return false;
@@ -455,14 +488,14 @@ fn has_command_negation(line: &str) -> bool {
         return false;
     };
 
-    let after_runas = if let Some(after_open) = rhs.trim_start().strip_prefix('(') {
-        after_open.split_once(')').map_or(rhs, |(_, rest)| rest)
-    } else {
-        rhs
-    };
-
-    for entry in after_runas.split(',') {
-        let cmd = strip_sudo_tags(entry.trim());
+    for entry in split_outside_parens(rhs.trim(), ',') {
+        let trimmed = entry.trim();
+        let after_runas = if let Some(after_open) = trimmed.strip_prefix('(') {
+            after_open.split_once(')').map_or(trimmed, |(_, rest)| rest)
+        } else {
+            trimmed
+        };
+        let cmd = strip_sudo_tags(after_runas.trim());
         if let Some(negated) = cmd.strip_prefix('!') {
             let target = negated.trim_start();
             if target.starts_with('/')
@@ -492,8 +525,15 @@ fn has_no_authenticate(line: &str) -> bool {
     if !is_defaults_line(line) {
         return false;
     }
-    let lower = line.to_ascii_lowercase();
-    lower.contains("!authenticate")
+    let Some(ws_pos) = line[8..].find(char::is_whitespace) else {
+        return false;
+    };
+    let body = line[8 + ws_pos..].trim();
+    split_defaults_entries(body).into_iter().any(|entry| {
+        entry
+            .strip_prefix('!')
+            .is_some_and(|rest| rest.trim().eq_ignore_ascii_case("authenticate"))
+    })
 }
 
 #[cfg(test)]
@@ -671,5 +711,43 @@ mod tests {
         let defaults_out = evaluate(&req, &view);
         assert_eq!(defaults_out.status, Status::Fail);
         assert_eq!(defaults_out.details.len(), 2, "{:?}", defaults_out.details);
+    }
+
+    #[test]
+    fn catches_user_list_with_root_multi_runas_negation_and_spaced_no_authenticate() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc")).expect("mkdir");
+        fs::write(
+            dir.path().join("etc/sudoers"),
+            "Defaults ! authenticate\n\
+             root , alice ALL=(ALL) ALL\n\
+             ops ALL=(www-data) /usr/bin/id, (root) !/bin/su\n\
+             User_Alias ADMINS = !bob\n",
+        )
+        .expect("write");
+
+        let view = RootFsSystemView::from_root(dir.path()).expect("view");
+        assert_eq!(
+            evaluate(&base_spec(SudoersMode::ForbidBroadRootTargets), &view).status,
+            Status::Fail
+        );
+        let neg = evaluate(&base_spec(SudoersMode::ForbidCommandNegations), &view);
+        assert_eq!(neg.status, Status::Fail);
+        assert_eq!(neg.details.len(), 1, "{:?}", neg.details);
+        assert_eq!(
+            evaluate(&base_spec(SudoersMode::ForbidNoAuthenticate), &view).status,
+            Status::Fail
+        );
+
+        // Exempt root with multi-host comma list must still pass.
+        fs::write(
+            dir.path().join("etc/sudoers"),
+            "root web1, web2 = (ALL) ALL\n",
+        )
+        .expect("write");
+        assert_eq!(
+            evaluate(&base_spec(SudoersMode::ForbidBroadRootTargets), &view).status,
+            Status::Pass
+        );
     }
 }

@@ -113,29 +113,28 @@ fn parse_shell_timeout_file(
         if clean.is_empty() {
             continue;
         }
-        for stmt in clean.split(';') {
-            let stmt = stmt.trim();
-            if stmt.is_empty() {
-                continue;
-            }
+        for stmt in split_shell_statements(clean) {
             let tokens: Vec<&str> = stmt.split_whitespace().collect();
-            if tokens.is_empty() {
+            let mut idx = 0;
+            while idx < tokens.len() && matches!(tokens[idx], "then" | "else" | "do" | "elif") {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
                 continue;
             }
 
             let mut is_readonly_stmt = false;
-            let mut idx = 0;
 
-            match tokens[0] {
+            match tokens[idx] {
                 "readonly" => {
                     is_readonly_stmt = true;
-                    idx = 1;
+                    idx += 1;
                 }
                 "export" => {
-                    idx = 1;
+                    idx += 1;
                 }
                 "declare" | "typeset" => {
-                    idx = 1;
+                    idx += 1;
                     while idx < tokens.len() && tokens[idx].starts_with('-') {
                         if tokens[idx].contains('r') {
                             is_readonly_stmt = true;
@@ -380,8 +379,8 @@ fn split_shell_statements(line: &str) -> Vec<&str> {
 fn extract_pam_umask(content: &str) -> Vec<String> {
     let mut vals = Vec::new();
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = strip_shell_comment(raw_line).trim();
+        if line.is_empty() {
             continue;
         }
         if !line.contains("pam_umask.so") {
@@ -441,13 +440,15 @@ mod tests {
         fs::write(dir.path().join("etc/profile.d/tmout.sh"), "TMOUT=300\n").expect("write");
         assert_eq!(evaluate(&spec, &view).status, Status::Fail);
 
-        // Compliant with readonly passes.
-        fs::write(
-            dir.path().join("etc/profile.d/tmout.sh"),
+        // Compliant with readonly passes (including conditional `if ...; then` and `&&`).
+        for script in [
             "readonly TMOUT=300; export TMOUT\n",
-        )
-        .expect("write");
-        assert_eq!(evaluate(&spec, &view).status, Status::Pass);
+            "if [ -n \"$PS1\" ]; then readonly TMOUT=600; fi\n",
+            "export TMOUT=600 && readonly TMOUT\n",
+        ] {
+            fs::write(dir.path().join("etc/profile.d/tmout.sh"), script).expect("write");
+            assert_eq!(evaluate(&spec, &view).status, Status::Pass, "{script}");
+        }
 
         // Permissive override in /etc/profile fails.
         fs::write(dir.path().join("etc/profile"), "TMOUT=0\n").expect("write");
@@ -487,7 +488,12 @@ mod tests {
         let view = RootFsSystemView::from_root(dir.path()).expect("view");
         assert_eq!(evaluate(&spec, &view).status, Status::Fail);
 
-        // Adding strict UMASK 077 passes.
+        // Adding strict UMASK 077 passes, and inline PAM comments are ignored.
+        fs::write(
+            dir.path().join("etc/pam.d/common-session"),
+            "session optional pam_umask.so umask=0027 # old umask=022\n",
+        )
+        .expect("write pam");
         fs::write(dir.path().join("etc/login.defs"), "UMASK 077\n").expect("write");
         assert_eq!(evaluate(&spec, &view).status, Status::Pass);
 

@@ -51,7 +51,11 @@ fn eval_key_value_bound(spec: &FileContentCheck, view: &dyn SystemView) -> Check
                     }
                     if let Some((k, v)) = parse_kv_line(line) {
                         if k == key {
-                            last_value = Some((path.clone(), v.to_string()));
+                            if v.is_empty() {
+                                last_value = None;
+                            } else {
+                                last_value = Some((path.clone(), v.to_string()));
+                            }
                         }
                     }
                 }
@@ -134,7 +138,7 @@ fn parse_kv_line(line: &str) -> Option<(&str, &str)> {
     if let Some((k, v)) = line.split_once('=') {
         let key = k.trim();
         let val = v.trim().trim_matches('"').trim_matches('\'');
-        if !key.is_empty() && !val.is_empty() && !key.contains(char::is_whitespace) {
+        if !key.is_empty() && !key.contains(char::is_whitespace) {
             return Some((key, val));
         }
     }
@@ -569,6 +573,15 @@ mod tests {
         )
         .expect("write drop-in");
         assert_eq!(evaluate(&spec, &view).status, Status::Pass);
+
+        // An empty assignment `Storage=` resets the setting to systemd default -> FAIL.
+        fs::write(
+            dir.path()
+                .join("etc/systemd/journald.conf.d/99-override.conf"),
+            "[Journal]\nStorage=\n",
+        )
+        .expect("write reset drop-in");
+        assert_eq!(evaluate(&spec, &view).status, Status::Fail);
     }
 
     #[test]

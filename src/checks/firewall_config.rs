@@ -2,6 +2,7 @@
 //! through [`SystemView`] (no `ufw` or `nft` subprocesses).
 
 use crate::checks::CheckOutcome;
+use crate::model::Status;
 use crate::rules::schema::{FirewallConfigCheck, FirewallConfigMode};
 use crate::sys::SystemView;
 
@@ -98,12 +99,13 @@ pub fn evaluate(spec: &FirewallConfigCheck, view: &dyn SystemView) -> CheckOutco
                     ],
                 );
             };
-            match active {
+            let outcome = match active {
                 ActiveFirewall::Ufw => eval_ufw_default_deny(view),
                 ActiveFirewall::Nftables => {
                     eval_nft_default_deny(nft_conf.as_deref().unwrap_or(""))
                 }
-            }
+            };
+            downgrade_pass_if_unreadable(outcome, unreadable)
         }
         FirewallConfigMode::LoopbackConfigured => {
             let Some(active) = pick_active(ufw_enabled, nft_enabled) else {
@@ -122,10 +124,11 @@ pub fn evaluate(spec: &FirewallConfigCheck, view: &dyn SystemView) -> CheckOutco
                     ],
                 );
             };
-            match active {
+            let outcome = match active {
                 ActiveFirewall::Ufw => eval_ufw_loopback(view),
                 ActiveFirewall::Nftables => eval_nft_loopback(nft_conf.as_deref().unwrap_or("")),
-            }
+            };
+            downgrade_pass_if_unreadable(outcome, unreadable)
         }
     }
 }
@@ -270,12 +273,33 @@ fn eval_ufw_default_deny(view: &dyn SystemView) -> CheckOutcome {
     }
 }
 
+fn downgrade_pass_if_unreadable(outcome: CheckOutcome, unreadable: Vec<String>) -> CheckOutcome {
+    if outcome.status == Status::Pass && !unreadable.is_empty() {
+        return CheckOutcome::warn(
+            outcome.expected.unwrap_or_default(),
+            "active firewall compliant, but another firewall configuration is unreadable",
+            unreadable,
+        );
+    }
+    outcome
+}
+
 fn eval_nft_default_deny(content: &str) -> CheckOutcome {
     let expected = expected_label(FirewallConfigMode::DefaultDenyInput);
-    let has_drop_input = content.lines().any(|raw| {
-        let line = raw.split('#').next().unwrap_or("").to_ascii_lowercase();
-        line.contains("hook input")
-            && (line.contains("policy drop") || line.contains("policy reject"))
+    let stripped: String = content
+        .lines()
+        .map(|raw| raw.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    let has_drop_input = stripped.split("chain ").skip(1).any(|rest| {
+        let Some((_, after_open)) = rest.split_once('{') else {
+            return false;
+        };
+        let block = after_open.split('}').next().unwrap_or("");
+        block.contains("hook input")
+            && (block.contains("policy drop") || block.contains("policy reject"))
     });
     if has_drop_input {
         CheckOutcome::pass(expected, "nftables input chain uses drop/reject policy")
@@ -303,7 +327,13 @@ fn eval_ufw_loopback(view: &dyn SystemView) -> CheckOutcome {
 
     let allows_lo = content.lines().any(|raw| {
         let line = raw.split('#').next().unwrap_or("").trim();
-        line.contains("-i lo") && line.contains("-j ACCEPT")
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let has_positive_lo = tokens
+            .windows(2)
+            .enumerate()
+            .any(|(idx, pair)| pair == ["-i", "lo"] && (idx == 0 || tokens[idx - 1] != "!"));
+        let has_accept = tokens.windows(2).any(|pair| pair == ["-j", "ACCEPT"]);
+        has_positive_lo && has_accept
     });
     let drops_spoof = content.lines().any(|raw| {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -522,15 +552,34 @@ mod tests {
         let view = RootFsSystemView::from_root(dir.path())
             .and_then(RootFsSystemView::with_fixture_meta)
             .expect("view");
-        assert_eq!(
-            evaluate(
-                &FirewallConfigCheck {
-                    mode: FirewallConfigMode::SingleFirewallEnabled
-                },
-                &view
-            )
-            .status,
-            Status::Warn
-        );
+        for mode in [
+            FirewallConfigMode::SingleFirewallEnabled,
+            FirewallConfigMode::DefaultDenyInput,
+        ] {
+            assert_eq!(
+                evaluate(&FirewallConfigCheck { mode }, &view).status,
+                Status::Warn,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_negated_ufw_loopback_and_supports_multiline_nft_chain() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc/ufw")).expect("mkdir");
+        fs::write(
+            dir.path().join("etc/ufw/before.rules"),
+            "-A ufw-before-input ! -i lo -j ACCEPT\n-A ufw-before-input -s 127.0.0.0/8 ! -i lo -j DROP\n",
+        )
+        .expect("write");
+        let view = RootFsSystemView::from_root(dir.path()).expect("view");
+        assert_eq!(eval_ufw_loopback(&view).status, Status::Fail);
+
+        let multiline = "table inet filter {\n  chain input {\n    type filter hook input priority 0;\n    policy drop;\n  }\n}\n";
+        assert_eq!(eval_nft_default_deny(multiline).status, Status::Pass);
+
+        let split_chains = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy accept;\n  }\n  chain forward {\n    type filter hook forward priority 0; policy drop;\n  }\n}\n";
+        assert_eq!(eval_nft_default_deny(split_chains).status, Status::Fail);
     }
 }

@@ -397,14 +397,14 @@ fn inspect_yum_repo(scan: &mut Scan<'_>, path: &str, content: &str) {
             let key = key.trim();
             let val = val.trim();
             if key.eq_ignore_ascii_case("enabled") {
-                enabled = val != "0" && !val.eq_ignore_ascii_case("false");
+                enabled = !is_yum_false(strip_ini_comment(val));
             } else if key.eq_ignore_ascii_case("baseurl") {
                 stanza_urls.extend(split_url_list(val));
                 in_baseurl = true;
             } else if key.eq_ignore_ascii_case("mirrorlist") || key.eq_ignore_ascii_case("metalink")
             {
                 stanza_urls.push(val.to_string());
-            } else if key.eq_ignore_ascii_case("gpgcheck") && is_yum_false(val) {
+            } else if key.eq_ignore_ascii_case("gpgcheck") && is_yum_false(strip_ini_comment(val)) {
                 gpg_disabled = true;
             }
         }
@@ -443,42 +443,59 @@ fn flush_yum_stanza(
 }
 
 fn inspect_apt_conf(path: &str, content: &str, violations: &mut Vec<String>) {
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line = strip_cpp_line_comment(raw_line).trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        let weakens = APT_CONF_WEAKENING_OPTIONS.iter().any(|option| {
-            lower.match_indices(option).any(|(pos, _)| {
-                let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
-                boundary_ok && apt_bool(apt_conf_value(&lower[pos + option.len()..])) == Some(true)
-            })
-        });
-        if weakens {
-            violations.push(format!(
-                "{path}:{}: APT configuration weakens GPG verification ({line})",
-                idx + 1
-            ));
+    let cleaned = strip_apt_conf_comments(content);
+    let lower = cleaned.to_ascii_lowercase();
+    for option in APT_CONF_WEAKENING_OPTIONS {
+        for (pos, _) in lower.match_indices(option) {
+            let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            if boundary_ok && apt_bool(apt_conf_value(&lower[pos + option.len()..])) == Some(true) {
+                violations.push(format!(
+                    "{path}: APT configuration weakens GPG verification ({option})"
+                ));
+            }
         }
     }
 }
 
-/// Strips a `//` line comment while leaving `//` inside double-quoted strings (such as URLs)
-/// intact.
-fn strip_cpp_line_comment(raw: &str) -> &str {
+/// Removes `//`, `#`, and `/* ... */` comments from `apt.conf` content while preserving
+/// double-quoted strings (such as URLs) and replacing comments with spaces so adjacent tokens
+/// stay separated across line breaks.
+fn strip_apt_conf_comments(raw: &str) -> String {
     let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
     let mut in_quotes = false;
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' if i == 0 || bytes[i - 1] != b'\\' => in_quotes = !in_quotes,
-            b'/' if !in_quotes && bytes.get(i + 1) == Some(&b'/') => return &raw[..i],
-            _ => {}
+        if !in_quotes {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push(' ');
+                continue;
+            }
+            if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/')) || bytes[i] == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
         }
-        i += 1;
+        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_quotes = !in_quotes;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    raw
+    out
+}
+
+fn strip_ini_comment(val: &str) -> &str {
+    val.split(['#', ';']).next().unwrap_or("").trim()
 }
 
 fn is_yum_false(val: &str) -> bool {
@@ -563,7 +580,7 @@ fn inspect_yum_global_conf(path: &str, content: &str, violations: &mut Vec<Strin
             continue;
         }
         if let Some((key, val)) = line.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("gpgcheck") && is_yum_false(val) {
+            if key.trim().eq_ignore_ascii_case("gpgcheck") && is_yum_false(strip_ini_comment(val)) {
                 violations.push(format!(
                     "{path}:{}: global package manager disables GPG check ({line})",
                     idx + 1
@@ -1091,11 +1108,56 @@ gpgcheck=1
         assert_eq!(out.status, Status::Fail);
         assert_eq!(out.details.len(), 2, "{:?}", out.details);
 
-        for disabled in ["gpgcheck=no", "gpgcheck=off"] {
+        for disabled in ["gpgcheck=no", "gpgcheck=off", "gpgcheck=0 # temporary"] {
             let yum_out = audit_yum_repo(&format!(
                 "[baseos]\nbaseurl=https://dl.rockylinux.org/pub/rocky/9/BaseOS/\n{disabled}\nenabled=1\n"
             ));
             assert_eq!(yum_out.status, Status::Fail, "{disabled}");
         }
+
+        // Disabled YUM repo with `enabled=no` or `enabled=off` is skipped.
+        for off in ["enabled=no", "enabled=off"] {
+            let yum_out = audit_yum_repo(&format!(
+                "[baseos]\nbaseurl=https://dl.rockylinux.org/pub/rocky/9/BaseOS/\ngpgcheck=1\nenabled=1\n\
+                 [disabled]\nbaseurl=https://evil.example/repo/\ngpgcheck=0\n{off}\n"
+            ));
+            assert_eq!(yum_out.status, Status::Pass, "{off}");
+        }
+
+        // Multi-line apt.conf directive fails; block-commented directive is ignored.
+        let ml = tempdir().expect("tempdir");
+        write(
+            ml.path(),
+            "etc/apt/sources.list.d/debian.sources",
+            BOOKWORM_DEBIAN_SOURCES,
+        );
+        write(
+            ml.path(),
+            "etc/apt/apt.conf.d/99block",
+            "/* APT::Get::AllowUnauthenticated \"true\"; */\n",
+        );
+        assert_eq!(audit(ml.path()).status, Status::Pass);
+
+        write(
+            ml.path(),
+            "etc/apt/apt.conf.d/99multiline",
+            "Acquire::AllowInsecureRepositories\n  \"true\";\n",
+        );
+        assert_eq!(audit(ml.path()).status, Status::Fail);
+
+        // Global dnf.conf with inline comment on gpgcheck=0 fails.
+        let dnf = tempdir().expect("tempdir");
+        write(
+            dnf.path(),
+            "etc/yum.repos.d/rocky.repo",
+            "[baseos]\nbaseurl=https://dl.rockylinux.org/pub/rocky/9/BaseOS/\ngpgcheck=1\n",
+        );
+        write(
+            dnf.path(),
+            "etc/dnf/dnf.conf",
+            "[main]\ngpgcheck=0 # temp\n",
+        );
+        let view = RootFsSystemView::from_root(dnf.path()).expect("view");
+        assert_eq!(evaluate(&rocky_spec(), &view).status, Status::Fail);
     }
 }
