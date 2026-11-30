@@ -232,10 +232,10 @@ pub(crate) fn expand_virtual_paths(
                         }
                     }
                 }
-                Err(err) if err.is_permission_denied() => {
+                Err(err) if err.is_not_found() => {}
+                Err(err) => {
                     unreadable.push(format!("{dir}: {err}"));
                 }
-                Err(_) => {}
             }
         } else {
             files.push(pattern.clone());
@@ -386,6 +386,30 @@ mod tests {
             out.details
                 .iter()
                 .any(|d| d.contains("cloud.sources: symbolic link target unavailable"))
+        );
+    }
+
+    #[test]
+    fn symlink_loop_dropin_directory_is_recorded_as_unreadable() {
+        let root = tempdir().expect("tempdir");
+        write(
+            root.path(),
+            "etc/apt/sources.list",
+            "deb http://deb.debian.org/debian bookworm main\n",
+        );
+        link(
+            root.path(),
+            "etc/apt/sources.list.d",
+            "/etc/apt/sources.list.d",
+        );
+
+        let view = RootFsSystemView::from_root(root.path()).expect("view");
+        let out = package_repos::evaluate(&debian_repos_spec(), &view);
+        assert_eq!(out.status, Status::Warn);
+        assert!(
+            out.details
+                .iter()
+                .any(|d| d.contains("/etc/apt/sources.list.d"))
         );
     }
 }

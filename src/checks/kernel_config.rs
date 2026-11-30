@@ -80,6 +80,9 @@ pub fn evaluate(spec: &KernelConfigCheck, view: &dyn SystemView) -> CheckOutcome
     )
 }
 
+/// Maximum decompressed size accepted for `/proc/config.gz` (real configs are ~250 KiB).
+const MAX_KCONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
 fn load_kernel_config(view: &dyn SystemView) -> Result<(String, String), String> {
     let mut attempts = Vec::new();
 
@@ -90,14 +93,8 @@ fn load_kernel_config(view: &dyn SystemView) -> Result<(String, String), String>
             Err(err) => attempts.push(format!("{boot_cfg}: {err}")),
         }
 
-        let proc_gz = "/proc/config.gz";
-        match view.read_bytes(proc_gz) {
-            Ok(bytes) => {
-                let text = decompress_gzip(&bytes)
-                    .map_err(|e| format!("failed to decompress {proc_gz}: {e}"))?;
-                return Ok((proc_gz.to_string(), text));
-            }
-            Err(err) => attempts.push(format!("{proc_gz}: {err}")),
+        if let Some(found) = try_read_proc_config_gz(view, &mut attempts)? {
+            return Ok(found);
         }
 
         let build_cfg = format!("/lib/modules/{release}/build/.config");
@@ -106,14 +103,8 @@ fn load_kernel_config(view: &dyn SystemView) -> Result<(String, String), String>
             Err(err) => attempts.push(format!("{build_cfg}: {err}")),
         }
     } else {
-        let proc_gz = "/proc/config.gz";
-        match view.read_bytes(proc_gz) {
-            Ok(bytes) => {
-                let text = decompress_gzip(&bytes)
-                    .map_err(|e| format!("failed to decompress {proc_gz}: {e}"))?;
-                return Ok((proc_gz.to_string(), text));
-            }
-            Err(err) => attempts.push(format!("{proc_gz}: {err}")),
+        if let Some(found) = try_read_proc_config_gz(view, &mut attempts)? {
+            return Ok(found);
         }
         attempts.push("/proc/sys/kernel/osrelease: not found".to_string());
     }
@@ -124,11 +115,36 @@ fn load_kernel_config(view: &dyn SystemView) -> Result<(String, String), String>
     ))
 }
 
-fn decompress_gzip(bytes: &[u8]) -> Result<String, std::io::Error> {
-    let mut decoder = GzDecoder::new(bytes);
-    let mut out = String::new();
-    decoder.read_to_string(&mut out)?;
-    Ok(out)
+fn try_read_proc_config_gz(
+    view: &dyn SystemView,
+    attempts: &mut Vec<String>,
+) -> Result<Option<(String, String)>, String> {
+    const PROC_GZ: &str = "/proc/config.gz";
+    match view.read_bytes(PROC_GZ) {
+        Ok(bytes) => {
+            let text = decompress_gzip_bounded(&bytes, MAX_KCONFIG_BYTES)
+                .map_err(|e| format!("failed to decompress {PROC_GZ}: {e}"))?;
+            Ok(Some((PROC_GZ.to_string(), text)))
+        }
+        Err(err) => {
+            attempts.push(format!("{PROC_GZ}: {err}"));
+            Ok(None)
+        }
+    }
+}
+
+fn decompress_gzip_bounded(bytes: &[u8], max_bytes: u64) -> Result<String, std::io::Error> {
+    let decoder = GzDecoder::new(bytes);
+    let mut limited = decoder.take(max_bytes.saturating_add(1));
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed kernel config exceeds {max_bytes} bytes limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn parse_kconfig(content: &str) -> BTreeMap<String, ConfigValue> {
@@ -240,5 +256,20 @@ mod tests {
         let view = RootFsSystemView::from_root(dir.path()).expect("view");
         let out = evaluate(&sample_spec(), &view);
         assert_eq!(out.status, Status::Warn);
+    }
+
+    #[test]
+    fn rejects_gzip_payload_exceeding_size_limit() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&vec![b'A'; 1024]).expect("gz");
+        let gz_bytes = enc.finish().expect("finish");
+
+        assert!(decompress_gzip_bounded(&gz_bytes, 512).is_err());
+        assert_eq!(
+            decompress_gzip_bounded(&gz_bytes, 1024)
+                .expect("within limit")
+                .len(),
+            1024
+        );
     }
 }

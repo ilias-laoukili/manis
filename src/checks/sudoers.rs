@@ -160,6 +160,7 @@ fn eval_require_defaults(
                 } else if let Some(neg) = token.strip_prefix('!') {
                     let key = neg.trim().to_ascii_lowercase();
                     enabled_flags.remove(&key);
+                    kv_values.remove(&key);
                     disabled_flags.insert(key);
                 } else {
                     let key = token.trim().to_ascii_lowercase();
@@ -265,7 +266,7 @@ fn logical_sudoers_lines(content: &str) -> Vec<(usize, String)> {
 
         if current.is_empty() {
             if trimmed.is_empty()
-                || trimmed.starts_with('#')
+                || is_sudoers_comment_line(trimmed)
                 || trimmed.starts_with("@include")
                 || trimmed.starts_with("@includedir")
             {
@@ -297,10 +298,25 @@ fn logical_sudoers_lines(content: &str) -> Vec<(usize, String)> {
     out
 }
 
+fn is_sudoers_comment_line(trimmed: &str) -> bool {
+    // In sudoers(5), `#<digits>` at the start of a line is a numeric UID user spec, not a comment.
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    !rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
 fn strip_inline_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
+    let mut in_quotes = false;
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'#' && (idx == 0 || bytes[idx - 1] != b'\\') {
+        if b == b'"' && (idx == 0 || bytes[idx - 1] != b'\\') {
+            in_quotes = !in_quotes;
+        } else if b == b'#'
+            && !in_quotes
+            && (idx == 0 || bytes[idx - 1] != b'\\')
+            && !bytes.get(idx + 1).is_some_and(u8::is_ascii_digit)
+        {
             return &line[..idx];
         }
     }
@@ -345,27 +361,42 @@ fn is_broad_root_target_rule(line: &str, ignore_users: &[String]) -> bool {
         return false;
     }
 
-    let rhs = rhs.trim();
-    let (target_is_broad_root, after_runas) = if let Some(after_open) = rhs.strip_prefix('(') {
-        let Some((runas, rest)) = after_open.split_once(')') else {
-            return false;
+    let mut target_is_broad_root = true;
+    for entry in split_outside_parens(rhs.trim(), ',') {
+        let trimmed = entry.trim();
+        let cmd_part = if let Some(after_open) = trimmed.strip_prefix('(') {
+            let Some((runas, rest)) = after_open.split_once(')') else {
+                continue;
+            };
+            target_is_broad_root = runas_targets_root_or_all(runas);
+            rest.trim()
+        } else {
+            trimmed
         };
-        (runas_targets_root_or_all(runas), rest.trim())
-    } else {
-        (true, rhs)
-    };
-
-    if !target_is_broad_root {
-        return false;
-    }
-
-    for entry in after_runas.split(',') {
-        let cmd = strip_sudo_tags(entry.trim());
-        if cmd == "ALL" {
+        if target_is_broad_root && strip_sudo_tags(cmd_part) == "ALL" {
             return true;
         }
     }
     false
+}
+
+fn split_outside_parens(raw: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                parts.push(&raw[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
 }
 
 fn runas_targets_root_or_all(runas: &str) -> bool {
@@ -373,7 +404,7 @@ fn runas_targets_root_or_all(runas: &str) -> bool {
     user_part
         .split(',')
         .map(str::trim)
-        .any(|u| u == "ALL" || u == "root")
+        .any(|u| u == "ALL" || u == "root" || u == "#0")
 }
 
 fn strip_sudo_tags(mut spec: &str) -> &str {
@@ -603,5 +634,42 @@ mod tests {
         let view = RootFsSystemView::from_root(dangling.path()).expect("view");
         let out = evaluate(&base_spec(SudoersMode::ForbidNoPasswd), &view);
         assert_eq!(out.status, Status::Warn);
+    }
+
+    #[test]
+    fn catches_numeric_uid_specs_multi_runas_and_negated_kv_defaults() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc/sudoers.d")).expect("mkdir");
+        fs::write(
+            dir.path().join("etc/sudoers"),
+            "Defaults use_pty, logfile=\"/var/log/sudo.log\", timestamp_timeout=15\n\
+             alice ALL=(#0) NOPASSWD: ALL\n\
+             #1000 ALL=(ALL) NOPASSWD: /usr/bin/id\n\
+             ops ALL=(www-data) /usr/bin/id, (root) ALL\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.path().join("etc/sudoers.d/override"),
+            "Defaults !logfile, !timestamp_timeout\n",
+        )
+        .expect("write override");
+
+        let view = RootFsSystemView::from_root(dir.path()).expect("view");
+
+        let broad = evaluate(&base_spec(SudoersMode::ForbidBroadRootTargets), &view);
+        assert_eq!(broad.status, Status::Fail);
+        assert_eq!(broad.details.len(), 2, "{:?}", broad.details);
+
+        let nopasswd = evaluate(&base_spec(SudoersMode::ForbidNoPasswd), &view);
+        assert_eq!(nopasswd.status, Status::Fail);
+        assert_eq!(nopasswd.details.len(), 2, "{:?}", nopasswd.details);
+
+        let mut req = base_spec(SudoersMode::RequireDefaults);
+        req.required_defaults = vec!["use_pty".to_string()];
+        req.required_kv_defaults = vec!["logfile".to_string()];
+        req.max_timestamp_timeout = Some(15);
+        let defaults_out = evaluate(&req, &view);
+        assert_eq!(defaults_out.status, Status::Fail);
+        assert_eq!(defaults_out.details.len(), 2, "{:?}", defaults_out.details);
     }
 }

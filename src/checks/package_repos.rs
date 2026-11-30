@@ -211,12 +211,17 @@ impl Scan<'_> {
             return CheckOutcome::fail(expected, actual, details);
         }
 
-        if self.repo_files_checked == 0 {
+        if self.repo_files_checked == 0 || self.urls_checked == 0 {
+            let actual = if self.repo_files_checked == 0 {
+                "no package repository configuration files found"
+            } else {
+                "no active package repository URIs found"
+            };
             return CheckOutcome::warn(
                 expected,
-                "no package repository configuration files found",
+                actual,
                 if self.unreadable.is_empty() {
-                    vec!["neither APT nor YUM/DNF repository files were found".to_string()]
+                    vec!["no active APT or YUM/DNF repository URIs were found".to_string()]
                 } else {
                     self.unreadable
                 },
@@ -399,9 +404,7 @@ fn inspect_yum_repo(scan: &mut Scan<'_>, path: &str, content: &str) {
             } else if key.eq_ignore_ascii_case("mirrorlist") || key.eq_ignore_ascii_case("metalink")
             {
                 stanza_urls.push(val.to_string());
-            } else if key.eq_ignore_ascii_case("gpgcheck")
-                && (val == "0" || val.eq_ignore_ascii_case("false"))
-            {
+            } else if key.eq_ignore_ascii_case("gpgcheck") && is_yum_false(val) {
                 gpg_disabled = true;
             }
         }
@@ -441,14 +444,15 @@ fn flush_yum_stanza(
 
 fn inspect_apt_conf(path: &str, content: &str, violations: &mut Vec<String>) {
     for (idx, raw_line) in content.lines().enumerate() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
+        let line = strip_cpp_line_comment(raw_line).trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let lower = line.to_ascii_lowercase();
         let weakens = APT_CONF_WEAKENING_OPTIONS.iter().any(|option| {
-            lower.find(option).is_some_and(|pos| {
-                apt_bool(apt_conf_value(&lower[pos + option.len()..])) == Some(true)
+            lower.match_indices(option).any(|(pos, _)| {
+                let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                boundary_ok && apt_bool(apt_conf_value(&lower[pos + option.len()..])) == Some(true)
             })
         });
         if weakens {
@@ -458,6 +462,31 @@ fn inspect_apt_conf(path: &str, content: &str, violations: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// Strips a `//` line comment while leaving `//` inside double-quoted strings (such as URLs)
+/// intact.
+fn strip_cpp_line_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' if i == 0 || bytes[i - 1] != b'\\' => in_quotes = !in_quotes,
+            b'/' if !in_quotes && bytes.get(i + 1) == Some(&b'/') => return &raw[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn is_yum_false(val: &str) -> bool {
+    let v = val.trim();
+    v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("off")
 }
 
 /// Returns the value that follows an APT configuration key: a `"quoted"` string or a bare word.
@@ -534,9 +563,7 @@ fn inspect_yum_global_conf(path: &str, content: &str, violations: &mut Vec<Strin
             continue;
         }
         if let Some((key, val)) = line.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("gpgcheck")
-                && (val.trim() == "0" || val.trim().eq_ignore_ascii_case("false"))
-            {
+            if key.trim().eq_ignore_ascii_case("gpgcheck") && is_yum_false(val) {
                 violations.push(format!(
                     "{path}:{}: global package manager disables GPG check ({line})",
                     idx + 1
@@ -1033,5 +1060,42 @@ gpgcheck=1
             out.actual.as_deref(),
             Some("4 repository URI(s) across 1 file(s) trusted with GPG intact")
         );
+    }
+
+    #[test]
+    fn warns_when_sources_list_only_contains_comments() {
+        let dir = tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "etc/apt/sources.list",
+            "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n",
+        );
+        assert_eq!(audit(dir.path()).status, Status::Warn);
+    }
+
+    #[test]
+    fn catches_apt_conf_after_url_or_false_and_yum_gpgcheck_no_off() {
+        let dir = tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "etc/apt/sources.list.d/debian.sources",
+            BOOKWORM_DEBIAN_SOURCES,
+        );
+        write(
+            dir.path(),
+            "etc/apt/apt.conf.d/99tricky",
+            "Acquire::http::Proxy \"http://proxy.internal:3128\"; Acquire::AllowInsecureRepositories \"true\";\n\
+             APT::Get::AllowUnauthenticated \"false\"; APT::Get::AllowUnauthenticated \"true\";\n",
+        );
+        let out = audit(dir.path());
+        assert_eq!(out.status, Status::Fail);
+        assert_eq!(out.details.len(), 2, "{:?}", out.details);
+
+        for disabled in ["gpgcheck=no", "gpgcheck=off"] {
+            let yum_out = audit_yum_repo(&format!(
+                "[baseos]\nbaseurl=https://dl.rockylinux.org/pub/rocky/9/BaseOS/\n{disabled}\nenabled=1\n"
+            ));
+            assert_eq!(yum_out.status, Status::Fail, "{disabled}");
+        }
     }
 }

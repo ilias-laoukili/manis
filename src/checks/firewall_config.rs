@@ -44,10 +44,19 @@ pub fn evaluate(spec: &FirewallConfigCheck, view: &dyn SystemView) -> CheckOutco
     let ufw_conf = view.read_to_string(UFW_CONF);
     let nft_conf = view.read_to_string(NFTABLES_CONF);
 
-    let ufw_present = ufw_conf.is_ok();
-    let nft_present = nft_conf.is_ok();
+    let mut unreadable = Vec::new();
+    if let Err(ref err) = ufw_conf {
+        if !err.is_not_found() {
+            unreadable.push(format!("{UFW_CONF}: {err}"));
+        }
+    }
+    if let Err(ref err) = nft_conf {
+        if !err.is_not_found() {
+            unreadable.push(format!("{NFTABLES_CONF}: {err}"));
+        }
+    }
 
-    if !ufw_present && !nft_present {
+    if ufw_conf.is_err() && nft_conf.is_err() {
         let mut details = Vec::new();
         if let Err(err) = ufw_conf {
             details.push(format!("{UFW_CONF}: {err}"));
@@ -68,9 +77,18 @@ pub fn evaluate(spec: &FirewallConfigCheck, view: &dyn SystemView) -> CheckOutco
         .is_ok_and(|c| is_nftables_active(c, view));
 
     match spec.mode {
-        FirewallConfigMode::SingleFirewallEnabled => eval_single_enabled(ufw_enabled, nft_enabled),
+        FirewallConfigMode::SingleFirewallEnabled => {
+            eval_single_enabled(ufw_enabled, nft_enabled, unreadable)
+        }
         FirewallConfigMode::DefaultDenyInput => {
             let Some(active) = pick_active(ufw_enabled, nft_enabled) else {
+                if !unreadable.is_empty() {
+                    return CheckOutcome::warn(
+                        expected_label(spec.mode),
+                        "firewall configuration partially unreadable",
+                        unreadable,
+                    );
+                }
                 return CheckOutcome::fail(
                     expected_label(spec.mode),
                     "no active host firewall enabled",
@@ -89,6 +107,13 @@ pub fn evaluate(spec: &FirewallConfigCheck, view: &dyn SystemView) -> CheckOutco
         }
         FirewallConfigMode::LoopbackConfigured => {
             let Some(active) = pick_active(ufw_enabled, nft_enabled) else {
+                if !unreadable.is_empty() {
+                    return CheckOutcome::warn(
+                        expected_label(spec.mode),
+                        "firewall configuration partially unreadable",
+                        unreadable,
+                    );
+                }
                 return CheckOutcome::fail(
                     expected_label(spec.mode),
                     "no active host firewall enabled",
@@ -129,16 +154,34 @@ fn pick_active(ufw_enabled: bool, nft_enabled: bool) -> Option<ActiveFirewall> {
     }
 }
 
-fn eval_single_enabled(ufw_enabled: bool, nft_enabled: bool) -> CheckOutcome {
+fn eval_single_enabled(
+    ufw_enabled: bool,
+    nft_enabled: bool,
+    unreadable: Vec<String>,
+) -> CheckOutcome {
     let expected = expected_label(FirewallConfigMode::SingleFirewallEnabled);
-    match (ufw_enabled, nft_enabled) {
-        (true, false) => CheckOutcome::pass(expected, "UFW enabled (ENABLED=yes)"),
-        (false, true) => CheckOutcome::pass(expected, "nftables enabled (/etc/nftables.conf + service)"),
-        (true, true) => CheckOutcome::fail(
+    if ufw_enabled && nft_enabled {
+        return CheckOutcome::fail(
             expected,
             "both UFW and nftables are enabled simultaneously",
-            vec!["disable either UFW or nftables to avoid conflicting netfilter rulesets".to_string()],
-        ),
+            vec![
+                "disable either UFW or nftables to avoid conflicting netfilter rulesets"
+                    .to_string(),
+            ],
+        );
+    }
+    if !unreadable.is_empty() {
+        return CheckOutcome::warn(
+            expected,
+            "firewall configuration partially unreadable; cannot verify single active firewall",
+            unreadable,
+        );
+    }
+    match (ufw_enabled, nft_enabled) {
+        (true, false) => CheckOutcome::pass(expected, "UFW enabled (ENABLED=yes)"),
+        (false, true) => {
+            CheckOutcome::pass(expected, "nftables enabled (/etc/nftables.conf + service)")
+        }
         (false, false) => CheckOutcome::fail(
             expected,
             "neither UFW nor nftables is enabled",
@@ -147,19 +190,25 @@ fn eval_single_enabled(ufw_enabled: bool, nft_enabled: bool) -> CheckOutcome {
                     .to_string(),
             ],
         ),
+        (true, true) => unreachable!(),
     }
 }
 
 fn is_ufw_enabled(content: &str) -> bool {
-    content.lines().any(|raw| {
+    let mut enabled = false;
+    for raw in content.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if let Some((k, v)) = line.split_once('=') {
-            k.trim().eq_ignore_ascii_case("ENABLED")
-                && v.trim().trim_matches('"').eq_ignore_ascii_case("yes")
-        } else {
-            false
+            if k.trim().eq_ignore_ascii_case("ENABLED") {
+                enabled = v
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .eq_ignore_ascii_case("yes");
+            }
         }
-    })
+    }
+    enabled
 }
 
 fn is_nftables_active(content: &str, view: &dyn SystemView) -> bool {
@@ -283,9 +332,24 @@ fn eval_ufw_loopback(view: &dyn SystemView) -> CheckOutcome {
 
 fn eval_nft_loopback(content: &str) -> CheckOutcome {
     let expected = expected_label(FirewallConfigMode::LoopbackConfigured);
-    let lower = content.to_ascii_lowercase();
-    let allows_lo = lower.contains("iif \"lo\" accept") || lower.contains("iifname \"lo\" accept");
-    let drops_spoof = lower.contains("127.0.0.0/8") && lower.contains("drop");
+    let mut allows_lo = false;
+    let mut drops_spoof = false;
+
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").to_ascii_lowercase();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("iif \"lo\" accept") || trimmed.contains("iifname \"lo\" accept") {
+            allows_lo = true;
+        }
+        if trimmed.contains("127.0.0.0/8")
+            && (trimmed.contains("drop") || trimmed.contains("reject"))
+        {
+            drops_spoof = true;
+        }
+    }
 
     if allows_lo && drops_spoof {
         CheckOutcome::pass(expected, "nftables allows lo and drops spoofed 127.0.0.0/8")
@@ -407,6 +471,57 @@ mod tests {
     fn warns_when_no_firewall_config_present() {
         let dir = tempdir().expect("tempdir");
         let view = RootFsSystemView::from_root(dir.path()).expect("view");
+        assert_eq!(
+            evaluate(
+                &FirewallConfigCheck {
+                    mode: FirewallConfigMode::SingleFirewallEnabled
+                },
+                &view
+            )
+            .status,
+            Status::Warn
+        );
+    }
+
+    #[test]
+    fn nft_loopback_ignores_comments_and_requires_drop_on_same_line() {
+        let commented = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    # iif \"lo\" accept\n    # iif != \"lo\" ip saddr 127.0.0.0/8 drop\n  }\n}\n";
+        assert_eq!(eval_nft_loopback(commented).status, Status::Fail);
+
+        let wrong_action = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    iif \"lo\" accept\n    ip saddr 127.0.0.0/8 accept\n  }\n}\n";
+        assert_eq!(eval_nft_loopback(wrong_action).status, Status::Fail);
+    }
+
+    #[test]
+    fn ufw_enabled_uses_last_assignment_and_unreadable_conf_warns() {
+        assert!(!is_ufw_enabled("ENABLED=yes\nENABLED=no\n"));
+        assert!(is_ufw_enabled("ENABLED=no\nENABLED=yes\n"));
+
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc/ufw")).expect("mkdir");
+        fs::create_dir_all(dir.path().join("etc/systemd/system/sysinit.target.wants"))
+            .expect("mkdir");
+        fs::write(dir.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").expect("write");
+        fs::write(
+            dir.path()
+                .join("etc/systemd/system/sysinit.target.wants/nftables.service"),
+            "",
+        )
+        .expect("write");
+        fs::write(
+            dir.path().join("etc/nftables.conf"),
+            "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n  }\n}\n",
+        )
+        .expect("write");
+        fs::write(
+            dir.path().join(crate::sys::rootfs::FIXTURE_META_FILE),
+            "[files.\"/etc/ufw/ufw.conf\"]\nunreadable = true\n",
+        )
+        .expect("overlay");
+
+        let view = RootFsSystemView::from_root(dir.path())
+            .and_then(RootFsSystemView::with_fixture_meta)
+            .expect("view");
         assert_eq!(
             evaluate(
                 &FirewallConfigCheck {
