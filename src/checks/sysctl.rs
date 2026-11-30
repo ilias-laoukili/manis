@@ -84,7 +84,6 @@ pub fn evaluate(spec: &SysctlCheck, view: &dyn SystemView) -> CheckOutcome {
     if !missing_details.is_empty() {
         let status = match spec.on_missing {
             MissingPolicy::Warn => Status::Warn,
-            MissingPolicy::Fail => Status::Fail,
         };
         return CheckOutcome {
             status,
@@ -128,7 +127,6 @@ fn eval_param(param: &SysctlParam, view: &dyn SystemView) -> ParamEval {
         SysctlOp::Eq => param.value.as_deref() == Some(raw.as_str()),
         SysctlOp::Ge => compare_int(&raw, param.value.as_deref(), |cur, exp| cur >= exp),
         SysctlOp::Le => compare_int(&raw, param.value.as_deref(), |cur, exp| cur <= exp),
-        SysctlOp::In => param.values.iter().any(|v| v == &raw),
     };
 
     if compliant {
@@ -160,7 +158,6 @@ fn format_expected(param: &SysctlParam) -> String {
         SysctlOp::Eq => format!("= {}", param.value.as_deref().unwrap_or("")),
         SysctlOp::Ge => format!(">= {}", param.value.as_deref().unwrap_or("")),
         SysctlOp::Le => format!("<= {}", param.value.as_deref().unwrap_or("")),
-        SysctlOp::In => format!("in [{}]", param.values.join(", ")),
     }
 }
 
@@ -176,7 +173,6 @@ mod tests {
             key: key.to_string(),
             op,
             value: Some(value.to_string()),
-            values: Vec::new(),
         }
     }
 

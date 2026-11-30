@@ -16,7 +16,7 @@ nist = ["AU-5"]
 
 [check]
 type = "file_content"
-mode = "regex"
-match_mode = "any_line"
+mode = "key_value_bound"
 paths = ["/etc/audit/auditd.conf"]
-pattern = '^disk_full_action\s*=\s*(halt|single)\b'
+key = "disk_full_action"
+allowed_values = ["halt", "single"]

@@ -31,7 +31,6 @@ pub fn evaluate(spec: &FileMetaCheck, view: &dyn SystemView) -> CheckOutcome {
         Err(err) if err.is_not_found() => {
             let status = match spec.on_missing {
                 FileMetaMissingPolicy::Warn => Status::Warn,
-                FileMetaMissingPolicy::Fail => Status::Fail,
                 FileMetaMissingPolicy::Skip => Status::Skip,
             };
             return CheckOutcome {
