@@ -109,6 +109,7 @@ fn civil_from_unix_days(days_since_epoch: i64) -> SimpleDate {
 
 /// Raw TOML representation of `manis.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawUserConfig {
     #[serde(default)]
     waivers: BTreeMap<String, RawWaiverEntry>,
@@ -117,6 +118,7 @@ struct RawUserConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawWaiverEntry {
     reason: String,
     #[serde(default)]
@@ -145,6 +147,7 @@ pub enum WaiverState<'a> {
 
 /// Additive overrides for check primitives (e.g. organization-specific SUID binaries or mirrors).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverridesConfig {
     #[serde(default)]
     pub suid_sgid: SuidSgidOverride,
@@ -153,12 +156,14 @@ pub struct OverridesConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SuidSgidOverride {
     #[serde(default)]
     pub extra_whitelist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackageReposOverride {
     #[serde(default)]
     pub extra_trusted_domains: Vec<String>,
@@ -316,5 +321,25 @@ reason = "   "
         )
         .unwrap_err();
         assert!(err.to_string().contains("reason"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_waivers_and_overrides() {
+        let typo_expire = UserConfig::parse(
+            r#"
+[waivers.KERN-002]
+reason = "Temporary exception"
+expire = "2026-06-01"
+"#,
+        );
+        assert!(typo_expire.is_err());
+
+        let typo_override = UserConfig::parse(
+            r#"
+[overrides.suid_sgid]
+whitelist = ["/opt/corp/helper"]
+"#,
+        );
+        assert!(typo_override.is_err());
     }
 }

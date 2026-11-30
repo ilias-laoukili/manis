@@ -1,6 +1,5 @@
 //! Output report formatters (`table`, `json`, `sarif`, `markdown`).
 
-pub mod json;
 pub mod markdown;
 pub mod sarif;
 pub mod table;
@@ -8,6 +7,20 @@ pub mod table;
 use crate::error::ManisError;
 use crate::model::AuditReport;
 use clap::ValueEnum;
+
+/// Deterministic JSON report formatter.
+pub mod json {
+    use crate::error::ManisError;
+    use crate::model::AuditReport;
+
+    /// Serializes `report` to deterministic, pretty-printed JSON.
+    pub fn render(report: &AuditReport) -> Result<String, ManisError> {
+        let mut json = serde_json::to_string_pretty(report)
+            .map_err(|e| ManisError::Io(format!("failed to serialize JSON report: {e}")))?;
+        json.push('\n');
+        Ok(json)
+    }
+}
 
 /// Supported audit report output formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

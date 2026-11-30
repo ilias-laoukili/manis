@@ -56,10 +56,10 @@ pub fn render(report: &AuditReport) -> String {
                 escape_md(&item.title)
             );
             if let Some(ref exp) = item.expected {
-                let _ = writeln!(out, "- **Expected:** `{}`", exp.replace('`', "'"));
+                let _ = writeln!(out, "- **Expected:** `{}`", escape_inline_code(exp));
             }
             if let Some(ref act) = item.actual {
-                let _ = writeln!(out, "- **Actual:** `{}`", act.replace('`', "'"));
+                let _ = writeln!(out, "- **Actual:** `{}`", escape_inline_code(act));
             }
             if !item.details.is_empty() {
                 out.push_str("- **Details:**\n");
@@ -80,5 +80,47 @@ pub fn render(report: &AuditReport) -> String {
 }
 
 fn escape_md(raw: &str) -> String {
-    raw.replace('|', "\\|")
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+}
+
+fn escape_inline_code(raw: &str) -> String {
+    raw.replace('`', "'").replace(['\r', '\n'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AuditSummary, BenchmarkRefs, RuleResult, Severity};
+
+    #[test]
+    fn escapes_html_and_newlines_in_untrusted_details() {
+        let result = RuleResult {
+            id: "FS-009".to_string(),
+            title: "World writable".to_string(),
+            status: Status::Fail,
+            severity: Severity::High,
+            references: BenchmarkRefs::default(),
+            artifact_uri: Some("tmp".to_string()),
+            expected: Some("none".to_string()),
+            actual: Some("1 file".to_string()),
+            details: vec!["/tmp/</details>\n<img src=x> | bad".to_string()],
+            remediation: "chmod o-w".to_string(),
+        };
+        let report = AuditReport {
+            schema_version: "1.0".to_string(),
+            tool_version: "1.0.0".to_string(),
+            profile: "cis-l1-server".to_string(),
+            root: "/".to_string(),
+            summary: AuditSummary::from_results(std::slice::from_ref(&result)),
+            results: vec![result],
+        };
+
+        let md = render(&report);
+        assert!(!md.contains("</details>\n<img"));
+        assert!(md.contains("&lt;/details&gt; &lt;img src=x&gt; \\| bad"));
+    }
 }
