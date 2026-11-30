@@ -6,37 +6,43 @@ use crate::rules::schema::SuidSgidCheck;
 use crate::sys::SystemView;
 use std::collections::BTreeSet;
 
-/// Evaluates SUID/SGID binaries across the filesystem via [`SystemView::walk_files`].
+/// Evaluates SUID/SGID binaries across the filesystem via [`SystemView::walk_security_entries`].
 pub fn evaluate(spec: &SuidSgidCheck, view: &dyn SystemView) -> CheckOutcome {
     let roots: Vec<&str> = spec.search_roots.iter().map(String::as_str).collect();
     let skips: Vec<&str> = spec.skip_dirs.iter().map(String::as_str).collect();
     let whitelist: BTreeSet<&str> = spec.whitelist.iter().map(String::as_str).collect();
+    let expected = if spec.forbid_world_writable {
+        "only whitelisted SUID/SGID binaries and zero world-writable SUID/SGID files"
+    } else {
+        "only whitelisted SUID/SGID binaries"
+    };
 
-    let walk = match view.walk_files(&roots, &skips) {
+    let walk = match view.walk_security_entries(&roots, &skips) {
         Ok(report) => report,
         Err(err) => {
-            return CheckOutcome::warn(
-                "only whitelisted SUID/SGID binaries and no world-writable SUID/SGID files",
-                "filesystem walk failed",
-                vec![err.to_string()],
-            );
+            return CheckOutcome::warn(expected, "filesystem walk failed", vec![err.to_string()]);
         }
     };
+
+    if walk.files_scanned == 0 && walk.dirs_scanned == 0 && walk.unreadable_paths.is_empty() {
+        return CheckOutcome::warn(
+            expected,
+            "no files or directories found under search roots",
+            vec!["filesystem tree is empty; cannot confirm SUID/SGID compliance".to_string()],
+        );
+    }
 
     let mut world_writable = Vec::new();
     let mut unlisted = Vec::new();
     let mut whitelisted_count = 0usize;
 
-    for file in &walk.files {
-        if !(file.meta.is_suid() || file.meta.is_sgid()) {
-            continue;
-        }
+    for file in &walk.suid_sgid_files {
         let bits = file.meta.perm_bits();
         let kind = match (file.meta.is_suid(), file.meta.is_sgid()) {
             (true, true) => "SUID+SGID",
             (true, false) => "SUID",
             (false, true) => "SGID",
-            (false, false) => unreachable!(),
+            (false, false) => continue,
         };
 
         if spec.forbid_world_writable && file.meta.is_world_writable() {
@@ -55,12 +61,6 @@ pub fn evaluate(spec: &SuidSgidCheck, view: &dyn SystemView) -> CheckOutcome {
             ));
         }
     }
-
-    let expected = if spec.forbid_world_writable {
-        "only whitelisted SUID/SGID binaries and zero world-writable SUID/SGID files"
-    } else {
-        "only whitelisted SUID/SGID binaries"
-    };
 
     if !world_writable.is_empty() || !unlisted.is_empty() {
         let mut summary_parts = Vec::new();
@@ -197,5 +197,9 @@ mod tests {
             .expect("view");
         let out = evaluate(&sample_spec(), &view);
         assert_eq!(out.status, Status::Warn);
+
+        let empty = tempdir().expect("tempdir");
+        let empty_view = RootFsSystemView::from_root(empty.path()).expect("view");
+        assert_eq!(evaluate(&sample_spec(), &empty_view).status, Status::Warn);
     }
 }

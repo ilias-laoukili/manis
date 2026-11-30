@@ -23,7 +23,17 @@ pub fn evaluate(spec: &PackageStateCheck, view: &dyn SystemView) -> CheckOutcome
         }
     };
 
-    let installed = parse_installed_dpkg_packages(&content);
+    let (stanza_count, installed) = parse_installed_dpkg_packages(&content);
+    if stanza_count == 0 {
+        return CheckOutcome::warn(
+            expected,
+            format!("{} contains no package entries", spec.dpkg_status_path),
+            vec![format!(
+                "{}: file is empty or malformed; cannot confirm package state",
+                spec.dpkg_status_path
+            )],
+        );
+    }
 
     match spec.mode {
         PackageStateMode::AllInstalled => {
@@ -108,15 +118,20 @@ fn describe_expected(spec: &PackageStateCheck) -> String {
     }
 }
 
-/// Parses RFC-822 stanzas in `/var/lib/dpkg/status` and returns every package whose status
-/// represents an installed (or half-installed/unpacked) package.
-fn parse_installed_dpkg_packages(content: &str) -> BTreeSet<String> {
+/// Parses RFC-822 stanzas in `/var/lib/dpkg/status` and returns `(stanza_count, installed)` where
+/// `installed` holds every package whose status represents a present package on disk.
+fn parse_installed_dpkg_packages(content: &str) -> (usize, BTreeSet<String>) {
+    let mut stanza_count = 0usize;
     let mut installed = BTreeSet::new();
     let mut current_pkg: Option<String> = None;
     let mut current_installed = false;
 
-    let flush = |pkg: &mut Option<String>, is_inst: &mut bool, set: &mut BTreeSet<String>| {
+    let flush = |pkg: &mut Option<String>,
+                 is_inst: &mut bool,
+                 count: &mut usize,
+                 set: &mut BTreeSet<String>| {
         if let Some(name) = pkg.take() {
+            *count += 1;
             if *is_inst {
                 set.insert(name);
             }
@@ -127,7 +142,12 @@ fn parse_installed_dpkg_packages(content: &str) -> BTreeSet<String> {
     for raw_line in content.lines() {
         let line = raw_line.trim_end();
         if line.is_empty() {
-            flush(&mut current_pkg, &mut current_installed, &mut installed);
+            flush(
+                &mut current_pkg,
+                &mut current_installed,
+                &mut stanza_count,
+                &mut installed,
+            );
             continue;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
@@ -137,16 +157,30 @@ fn parse_installed_dpkg_packages(content: &str) -> BTreeSet<String> {
             current_pkg = Some(val.trim().to_string());
         } else if let Some(val) = line.strip_prefix("Status:") {
             let tokens: Vec<&str> = val.split_whitespace().collect();
-            // Standard installed stanza: `Status: install ok installed`
-            // Also flag unpacked/half-installed states; ignore `deinstall ok config-files` / `not-installed`.
-            current_installed = tokens
-                .last()
-                .is_some_and(|state| matches!(*state, "installed" | "unpacked" | "half-installed"));
+            // Standard installed stanza: `Status: install ok installed`.
+            // Flag every state where package files are unpacked on disk; ignore
+            // `deinstall ok config-files` and `not-installed`.
+            current_installed = tokens.last().is_some_and(|state| {
+                matches!(
+                    *state,
+                    "installed"
+                        | "unpacked"
+                        | "half-installed"
+                        | "half-configured"
+                        | "triggers-awaited"
+                        | "triggers-pending"
+                )
+            });
         }
     }
-    flush(&mut current_pkg, &mut current_installed, &mut installed);
+    flush(
+        &mut current_pkg,
+        &mut current_installed,
+        &mut stanza_count,
+        &mut installed,
+    );
 
-    installed
+    (stanza_count, installed)
 }
 
 #[cfg(test)]
@@ -232,5 +266,28 @@ Version: 4.5
         let out = evaluate(&make_spec(PackageStateMode::AllAbsent, &["telnet"]), &view);
         assert_eq!(out.status, Status::Warn);
         assert_eq!(out.details.len(), 1);
+
+        // Empty status file must also WARN, never PASS.
+        fs::create_dir_all(dir.path().join("var/lib/dpkg")).expect("mkdir");
+        fs::write(dir.path().join("var/lib/dpkg/status"), "").expect("write empty");
+        assert_eq!(
+            evaluate(&make_spec(PackageStateMode::AllAbsent, &["telnet"]), &view).status,
+            Status::Warn
+        );
+
+        // half-configured / triggers-pending packages are treated as present.
+        fs::write(
+            dir.path().join("var/lib/dpkg/status"),
+            "Package: telnetd\nStatus: install ok half-configured\n\nPackage: nis\nStatus: install ok triggers-pending\n",
+        )
+        .expect("write");
+        assert_eq!(
+            evaluate(&make_spec(PackageStateMode::AllAbsent, &["telnetd"]), &view).status,
+            Status::Fail
+        );
+        assert_eq!(
+            evaluate(&make_spec(PackageStateMode::AllAbsent, &["nis"]), &view).status,
+            Status::Fail
+        );
     }
 }

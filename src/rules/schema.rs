@@ -135,8 +135,6 @@ pub enum MissingPolicy {
     /// Report `WARN` (default — never silently `PASS`).
     #[default]
     Warn,
-    /// Report `FAIL`.
-    Fail,
 }
 
 /// Missing-file policy for `file_meta` checks (allows `skip` for optional backup files).
@@ -146,8 +144,6 @@ pub enum FileMetaMissingPolicy {
     /// Report `WARN` (default).
     #[default]
     Warn,
-    /// Report `FAIL`.
-    Fail,
     /// Report `SKIP` when an optional file (e.g., `/etc/shadow-`) does not exist.
     Skip,
 }
@@ -159,7 +155,6 @@ pub enum SysctlOp {
     Eq,
     Ge,
     Le,
-    In,
 }
 
 /// Single `sysctl` parameter assertion.
@@ -170,9 +165,6 @@ pub struct SysctlParam {
     /// Expected scalar value for `eq`, `ge`, or `le`.
     #[serde(default)]
     pub value: Option<String>,
-    /// Allowed values for `in`.
-    #[serde(default)]
-    pub values: Vec<String>,
 }
 
 /// Declarative `sysctl` check primitive.
@@ -230,14 +222,10 @@ pub struct MountOptionsCheck {
 pub enum SshdOp {
     /// Case-insensitive exact value match.
     Eq,
-    /// Integer `<= value` (and `>= min_value` if specified).
+    /// Integer or OpenSSH duration `<= value` (and `>= min_value` if specified).
     Le,
-    /// Integer `>= value`.
-    Ge,
     /// Case-insensitive membership in `values`.
     In,
-    /// Case-insensitive exclusion from `values`.
-    NotIn,
     /// Directive must be present and non-empty (and not `"none"`).
     Present,
     /// Comma-separated list where every algorithm must belong to `values`.
@@ -352,6 +340,9 @@ pub struct FileContentCheck {
     /// meaning permanent lock until admin unlock).
     #[serde(default)]
     pub allow_zero: bool,
+    /// Allowed case-insensitive string values for `key_value_bound` (last-occurrence-wins).
+    #[serde(default)]
+    pub allowed_values: Vec<String>,
     /// When `true` in `apparmor_profiles`, all loaded profiles must be in `(enforce)` mode.
     #[serde(default)]
     pub require_enforce: bool,

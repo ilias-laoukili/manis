@@ -18,7 +18,7 @@ nist = ["AU-4", "AU-9"]
 
 [check]
 type = "file_content"
-mode = "regex"
-match_mode = "any_line"
+mode = "key_value_bound"
 paths = ["/etc/systemd/journald.conf", "/etc/systemd/journald.conf.d/*.conf"]
-pattern = '^Storage\s*=\s*persistent\b'
+key = "Storage"
+allowed_values = ["persistent"]

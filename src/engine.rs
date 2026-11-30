@@ -6,6 +6,7 @@ use crate::error::ManisError;
 use crate::model::{AuditReport, AuditSummary, RuleResult, Status};
 use crate::rules::RuleRegistry;
 use crate::sys::SystemView;
+use std::collections::BTreeSet;
 
 /// Schema version emitted in structured JSON reports.
 pub const REPORT_SCHEMA_VERSION: &str = "1.0";
@@ -28,6 +29,18 @@ pub fn run_audit_with_config(
     config: &UserConfig,
     today: Option<SimpleDate>,
 ) -> Result<AuditReport, ManisError> {
+    if !config.waivers.is_empty() {
+        let known_ids: BTreeSet<String> = registry
+            .all_rules()
+            .iter()
+            .map(|r| r.id.to_ascii_uppercase())
+            .collect();
+        for rule_id in config.waivers.keys() {
+            if !known_ids.contains(rule_id) {
+                return Err(ManisError::UnknownRule(rule_id.clone()));
+            }
+        }
+    }
     let selected = registry.rules_for_profile(profile)?;
     let reference_date = today.unwrap_or_else(SimpleDate::today_utc);
 
@@ -70,4 +83,22 @@ pub fn run_audit_with_config(
         summary,
         results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::RootFsSystemView;
+    use tempfile::tempdir;
+
+    #[test]
+    fn rejects_waiver_targeting_unknown_rule_id() {
+        let reg = RuleRegistry::load_embedded().expect("registry");
+        let dir = tempdir().expect("tempdir");
+        let view = RootFsSystemView::from_root(dir.path()).expect("view");
+        let cfg = UserConfig::parse("[waivers.SHH-002]\nreason = \"typo\"\n").expect("parse");
+
+        let err = run_audit_with_config(&reg, "cis-l1-server", &view, &cfg, None).unwrap_err();
+        assert!(matches!(err, ManisError::UnknownRule(id) if id == "SHH-002"));
+    }
 }

@@ -16,12 +16,14 @@
 //! Live mode (`/`) is unchanged: the kernel resolves paths against the real host root.
 
 use crate::error::{ManisError, SystemError};
-use crate::sys::{DirEntryInfo, FileMeta, SystemView, WalkReport, WalkedFile};
+use crate::sys::{DirEntryInfo, FileMeta, SecurityWalkReport, SystemView, WalkReport, WalkedFile};
 use serde::Deserialize;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 /// Fixture metadata overlay filename, applied ONLY on explicit opt-in in `--root <path>` mode
 /// ([`RootFsSystemView::with_fixture_meta`], CLI `--fixture-meta`).
@@ -131,8 +133,10 @@ impl ParsedOverlay {
     }
 }
 
+type WalkCacheKey = (Vec<String>, Vec<String>);
+
 /// [`SystemView`] backed by either the live root `/` or an offline `--root <path>` directory.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RootFsSystemView {
     root: PathBuf,
     display_root: String,
@@ -142,6 +146,21 @@ pub struct RootFsSystemView {
     /// `true` ONLY when constructed via [`Self::from_root`]: paths and symlinks are resolved
     /// inside `root` (see the module documentation). Always `false` in live host mode (`/`).
     confined: bool,
+    /// Per-`(roots, skip_dirs)` cache for [`SystemView::walk_security_entries`] so `FS-002` and
+    /// `FS-009` share a single filesystem traversal.
+    security_walk_cache: Mutex<BTreeMap<WalkCacheKey, SecurityWalkReport>>,
+}
+
+impl Clone for RootFsSystemView {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            display_root: self.display_root.clone(),
+            overlay: self.overlay.clone(),
+            confined: self.confined,
+            security_walk_cache: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 impl RootFsSystemView {
@@ -154,6 +173,7 @@ impl RootFsSystemView {
             display_root: "/".to_string(),
             overlay: None,
             confined: false,
+            security_walk_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -181,6 +201,7 @@ impl RootFsSystemView {
             display_root: root_path.display().to_string(),
             overlay: None,
             confined: true,
+            security_walk_cache: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -310,76 +331,107 @@ impl RootFsSystemView {
         Ok(out)
     }
 
-    /// Recursively walks `vdir`.
+    /// Recursively walks `vdir`, delivering regular files, directories, and unreadable paths to
+    /// `visit`.
     ///
     /// `host_dir` is `None` for a walk root, which is resolved once through [`Self::host_path`].
-    /// Descendants are reached by joining entry names onto their already resolved parent:
-    /// symlink entries are never traversed, so no further resolution is needed.
-    fn walk_dir_recursive(
+    /// Descendants keep the raw OS [`OsString`] path from `fs::read_dir` so non-UTF-8 directory
+    /// names on Linux are traversed without turning into bogus `NotFound` errors.
+    fn walk_dir_recursive<F>(
         &self,
         vdir: &str,
         host_dir: Option<&Path>,
         skip_dirs: &[String],
-        report: &mut WalkReport,
-    ) -> Result<(), SystemError> {
+        visit: &mut F,
+    ) where
+        F: FnMut(WalkEvent),
+    {
         if should_skip(vdir, skip_dirs) {
-            return Ok(());
+            return;
         }
         if self.check_overlay_readable(vdir).is_err() {
-            report.unreadable_paths.push(vdir.to_string());
-            return Ok(());
+            visit(WalkEvent::Unreadable(vdir.to_string()));
+            return;
         }
 
-        let listing = match host_dir {
-            Some(dir) => self
-                .read_dir_at(vdir, dir)
-                .map(|entries| (dir.to_path_buf(), entries)),
-            None => self
-                .host_path(vdir, FinalComponent::Follow)
-                .and_then(|dir| self.read_dir_at(vdir, &dir).map(|entries| (dir, entries))),
+        let resolved_dir = match host_dir {
+            Some(dir) => Ok(dir.to_path_buf()),
+            None => self.host_path(vdir, FinalComponent::Follow),
         };
-        let (dir, entries) = match listing {
-            Ok(found) => found,
+        let dir = match resolved_dir {
+            Ok(d) => d,
             Err(err) if err.is_permission_denied() => {
-                report.unreadable_paths.push(vdir.to_string());
-                return Ok(());
+                visit(WalkEvent::Unreadable(vdir.to_string()));
+                return;
             }
-            Err(err) if err.is_not_found() => return Ok(()),
+            Err(err) if err.is_not_found() => return,
             Err(err) => {
-                report.unreadable_paths.push(format!("{vdir} ({err})"));
-                return Ok(());
+                visit(WalkEvent::Unreadable(format!("{vdir} ({err})")));
+                return;
             }
         };
 
-        for entry in entries {
-            if self.is_internal_meta_file(&entry.path) {
-                continue;
-            }
-            if entry.is_symlink {
-                continue;
-            }
-            let host_entry = dir.join(&entry.name);
-            if entry.is_dir {
-                if !should_skip(&entry.path, skip_dirs) {
-                    if let Ok(meta) = self.metadata_at(&entry.path, &host_entry) {
-                        report.dirs.push(WalkedFile {
-                            path: entry.path.clone(),
-                            meta,
-                        });
-                    }
-                    self.walk_dir_recursive(&entry.path, Some(&host_entry), skip_dirs, report)?;
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = SystemError::from_io(vdir, &e);
+                if err.is_permission_denied() {
+                    visit(WalkEvent::Unreadable(vdir.to_string()));
+                } else if !err.is_not_found() {
+                    visit(WalkEvent::Unreadable(format!("{vdir} ({err})")));
                 }
-            } else if entry.is_file {
-                match self.metadata_at(&entry.path, &host_entry) {
-                    Ok(meta) => report.files.push(WalkedFile {
-                        path: entry.path,
-                        meta,
-                    }),
-                    Err(_) => report.unreadable_paths.push(entry.path),
+                return;
+            }
+        };
+
+        let mut raw_entries = Vec::new();
+        for item in read {
+            match item {
+                Ok(entry) => raw_entries.push((entry.file_name(), entry)),
+                Err(e) => {
+                    let err = SystemError::from_io(vdir, &e);
+                    visit(WalkEvent::Unreadable(format!("{vdir} ({err})")));
                 }
             }
         }
-        Ok(())
+        raw_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (raw_name, entry) in raw_entries {
+            let display_name = raw_name.to_string_lossy();
+            let vpath = if vdir == "/" {
+                format!("/{display_name}")
+            } else {
+                format!("{vdir}/{display_name}")
+            };
+            if self.is_internal_meta_file(&vpath) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                visit(WalkEvent::Unreadable(vpath));
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let host_entry = entry.path();
+            if ft.is_dir() {
+                if !should_skip(&vpath, skip_dirs) {
+                    match self.metadata_at(&vpath, &host_entry) {
+                        Ok(meta) => visit(WalkEvent::Dir(WalkedFile {
+                            path: vpath.clone(),
+                            meta,
+                        })),
+                        Err(_) => visit(WalkEvent::Unreadable(vpath.clone())),
+                    }
+                    self.walk_dir_recursive(&vpath, Some(&host_entry), skip_dirs, visit);
+                }
+            } else if ft.is_file() {
+                match self.metadata_at(&vpath, &host_entry) {
+                    Ok(meta) => visit(WalkEvent::File(WalkedFile { path: vpath, meta })),
+                    Err(_) => visit(WalkEvent::Unreadable(vpath)),
+                }
+            }
+        }
     }
 }
 
@@ -441,21 +493,90 @@ impl SystemView for RootFsSystemView {
     }
 
     fn walk_files(&self, roots: &[&str], skip_dirs: &[&str]) -> Result<WalkReport, SystemError> {
+        let norm_roots: Vec<String> = roots
+            .iter()
+            .map(|r| normalize_virtual_path(r))
+            .collect::<Result<_, _>>()?;
         let norm_skips: Vec<String> = skip_dirs
             .iter()
             .filter_map(|s| normalize_virtual_path(s).ok())
             .collect();
 
         let mut report = WalkReport::default();
-        for root in roots {
-            let norm = normalize_virtual_path(root)?;
-            self.walk_dir_recursive(&norm, None, &norm_skips, &mut report)?;
+        for norm in &norm_roots {
+            self.walk_dir_recursive(norm, None, &norm_skips, &mut |event| match event {
+                WalkEvent::File(file) => report.files.push(file),
+                WalkEvent::Dir(dir) => report.dirs.push(dir),
+                WalkEvent::Unreadable(path) => report.unreadable_paths.push(path),
+            });
         }
         report.files.sort_by(|a, b| a.path.cmp(&b.path));
         report.dirs.sort_by(|a, b| a.path.cmp(&b.path));
         report.unreadable_paths.sort();
         report.unreadable_paths.dedup();
         Ok(report)
+    }
+
+    fn walk_security_entries(
+        &self,
+        roots: &[&str],
+        skip_dirs: &[&str],
+    ) -> Result<SecurityWalkReport, SystemError> {
+        let norm_roots: Vec<String> = roots
+            .iter()
+            .map(|r| normalize_virtual_path(r))
+            .collect::<Result<_, _>>()?;
+        let norm_skips: Vec<String> = skip_dirs
+            .iter()
+            .filter_map(|s| normalize_virtual_path(s).ok())
+            .collect();
+        let cache_key = (norm_roots.clone(), norm_skips.clone());
+
+        if let Ok(cache) = self.security_walk_cache.lock() {
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok(cached.clone());
+            }
+        }
+
+        let mut summary = SecurityWalkReport::default();
+        for norm in &norm_roots {
+            self.walk_dir_recursive(norm, None, &norm_skips, &mut |event| match event {
+                WalkEvent::File(file) => {
+                    summary.files_scanned += 1;
+                    let is_suid_sgid = file.meta.is_suid() || file.meta.is_sgid();
+                    let is_ww = file.meta.is_world_writable();
+                    if is_suid_sgid && is_ww {
+                        summary.suid_sgid_files.push(file.clone());
+                        summary.world_writable_files.push(file);
+                    } else if is_suid_sgid {
+                        summary.suid_sgid_files.push(file);
+                    } else if is_ww {
+                        summary.world_writable_files.push(file);
+                    }
+                }
+                WalkEvent::Dir(dir) => {
+                    summary.dirs_scanned += 1;
+                    if dir.meta.is_world_writable() && !dir.meta.has_sticky_bit() {
+                        summary.world_writable_dirs_no_sticky.push(dir);
+                    }
+                }
+                WalkEvent::Unreadable(path) => summary.unreadable_paths.push(path),
+            });
+        }
+        summary.suid_sgid_files.sort_by(|a, b| a.path.cmp(&b.path));
+        summary
+            .world_writable_files
+            .sort_by(|a, b| a.path.cmp(&b.path));
+        summary
+            .world_writable_dirs_no_sticky
+            .sort_by(|a, b| a.path.cmp(&b.path));
+        summary.unreadable_paths.sort();
+        summary.unreadable_paths.dedup();
+
+        if let Ok(mut cache) = self.security_walk_cache.lock() {
+            cache.insert(cache_key, summary.clone());
+        }
+        Ok(summary)
     }
 
     fn kernel_release(&self) -> Result<String, SystemError> {
@@ -471,7 +592,7 @@ impl SystemView for RootFsSystemView {
         }
 
         // Fallback: inspect `/boot/config-*` when `/proc/sys/kernel/osrelease` is absent
-        // (common on mounted offline rootfs images).
+        // (common on mounted offline rootfs images), preferring the newest kernel release.
         if let Ok(entries) = self.read_dir("/boot") {
             let mut releases: Vec<String> = entries
                 .into_iter()
@@ -479,15 +600,44 @@ impl SystemView for RootFsSystemView {
                 .filter_map(|e| e.name.strip_prefix("config-").map(ToString::to_string))
                 .filter(|s| !s.is_empty())
                 .collect();
-            releases.sort();
-            if let Some(first) = releases.into_iter().next() {
-                return Ok(first);
+            releases.sort_by(|a, b| cmp_kernel_release(a, b));
+            if let Some(latest) = releases.pop() {
+                return Ok(latest);
             }
         }
 
         Err(SystemError::NotFound(
             "/proc/sys/kernel/osrelease".to_string(),
         ))
+    }
+}
+
+enum WalkEvent {
+    File(WalkedFile),
+    Dir(WalkedFile),
+    Unreadable(String),
+}
+
+/// Compares kernel release strings numerically across `.` and `-` segments so `6.8.0-100`
+/// sorts after `6.8.0-51` and `6.8.0-45`.
+fn cmp_kernel_release(a: &str, b: &str) -> Ordering {
+    let mut left = a.split(['.', '-']);
+    let mut right = b.split(['.', '-']);
+    loop {
+        match (left.next(), right.next()) {
+            (Some(l), Some(r)) => {
+                let ord = match (l.parse::<u64>(), r.parse::<u64>()) {
+                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                    _ => l.cmp(r),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return a.cmp(b),
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+        }
     }
 }
 
@@ -953,5 +1103,72 @@ unreadable = true
             view.with_fixture_meta(),
             Err(ManisError::Config(_))
         ));
+    }
+
+    #[test]
+    fn offline_kernel_release_picks_newest_version_numerically() {
+        let root = tempdir().expect("root");
+        for rel in [
+            "boot/config-6.8.0-45-generic",
+            "boot/config-6.8.0-51-generic",
+            "boot/config-6.8.0-100-generic",
+        ] {
+            let p = root.path().join(rel);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            fs::write(p, "CONFIG_SECCOMP=y\n").expect("write");
+        }
+
+        let view = RootFsSystemView::from_root(root.path()).expect("view");
+        assert_eq!(view.kernel_release().expect("release"), "6.8.0-100-generic");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn walk_traverses_non_utf8_directories() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempdir().expect("root");
+        let bad_dir = root.path().join(OsStr::from_bytes(b"dir-\xff-raw"));
+        fs::create_dir_all(&bad_dir).expect("mkdir");
+        fs::write(bad_dir.join("file.bin"), b"x").expect("write");
+
+        let view = RootFsSystemView::from_root(root.path()).expect("view");
+        let report = view.walk_files(&["/"], &[]).expect("walk");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.unreadable_paths, Vec::<String>::new());
+    }
+
+    #[test]
+    fn walk_security_entries_filters_and_caches() {
+        let root = tempdir().expect("root");
+        fs::create_dir_all(root.path().join("usr/bin")).expect("mkdir");
+        fs::create_dir_all(root.path().join("var/open")).expect("mkdir");
+        fs::write(root.path().join("usr/bin/passwd"), b"x").expect("write");
+        fs::write(root.path().join("usr/bin/ls"), b"x").expect("write");
+        fs::write(root.path().join("var/open/secret"), b"x").expect("write");
+        fs::write(
+            root.path().join(FIXTURE_META_FILE),
+            r#"
+[files."/usr/bin/passwd"]
+mode = "4755"
+[files."/var/open"]
+mode = "0777"
+[files."/var/open/secret"]
+mode = "0666"
+"#,
+        )
+        .expect("overlay");
+
+        let view = RootFsSystemView::from_root(root.path())
+            .and_then(RootFsSystemView::with_fixture_meta)
+            .expect("view");
+        let first = view.walk_security_entries(&["/"], &[]).expect("walk 1");
+        assert_eq!(first.files_scanned, 3);
+        assert_eq!(first.suid_sgid_files.len(), 1);
+        assert_eq!(first.world_writable_files.len(), 1);
+        assert_eq!(first.world_writable_dirs_no_sticky.len(), 1);
+        let second = view.walk_security_entries(&["/"], &[]).expect("walk 2");
+        assert_eq!(first, second);
     }
 }

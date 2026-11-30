@@ -15,7 +15,7 @@ nist = ["AU-4", "AU-11"]
 
 [check]
 type = "file_content"
-mode = "regex"
-match_mode = "any_line"
+mode = "key_value_bound"
 paths = ["/etc/audit/auditd.conf"]
-pattern = '^max_log_file_action\s*=\s*keep_logs\b'
+key = "max_log_file_action"
+allowed_values = ["keep_logs"]

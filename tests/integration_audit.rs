@@ -343,16 +343,12 @@ fn empty_root_never_produces_false_pass_on_missing_configs() {
 
     assert_eq!(report.summary.total, 103);
     for res in &report.results {
-        if res.id == "FS-002" {
-            assert_eq!(res.status, Status::Pass);
-        } else {
-            assert_ne!(
-                res.status,
-                Status::Pass,
-                "rule {} must not silently PASS on an empty root",
-                res.id
-            );
-        }
+        assert_ne!(
+            res.status,
+            Status::Pass,
+            "rule {} must not silently PASS on an empty root",
+            res.id
+        );
     }
 }
 
@@ -375,16 +371,12 @@ fn root_of_absolute_symlinks_into_host_tree_audits_like_empty_root() {
 
     assert_eq!(report.summary.total, 103);
     for res in &report.results {
-        if res.id == "FS-002" {
-            assert_eq!(res.status, Status::Pass);
-        } else {
-            assert_ne!(
-                res.status,
-                Status::Pass,
-                "rule {} must not PASS from a host file reached through a symlink",
-                res.id
-            );
-        }
+        assert_ne!(
+            res.status,
+            Status::Pass,
+            "rule {} must not PASS from a host file reached through a symlink",
+            res.id
+        );
     }
 }
 

@@ -13,14 +13,14 @@ pub fn evaluate(spec: &WorldWritableCheck, view: &dyn SystemView) -> CheckOutcom
     let skips: Vec<&str> = spec.skip_dirs.iter().map(String::as_str).collect();
     let expected = "zero world-writable regular files and sticky bit (+t) set on all world-writable directories";
 
-    let walk = match view.walk_files(&roots, &skips) {
+    let walk = match view.walk_security_entries(&roots, &skips) {
         Ok(report) => report,
         Err(err) => {
             return CheckOutcome::warn(expected, "filesystem walk failed", vec![err.to_string()]);
         }
     };
 
-    if walk.files.is_empty() && walk.dirs.is_empty() && walk.unreadable_paths.is_empty() {
+    if walk.files_scanned == 0 && walk.dirs_scanned == 0 && walk.unreadable_paths.is_empty() {
         return CheckOutcome::warn(
             expected,
             "no files or directories found under search roots",
@@ -30,27 +30,23 @@ pub fn evaluate(spec: &WorldWritableCheck, view: &dyn SystemView) -> CheckOutcom
 
     let mut ww_files = Vec::new();
     if spec.check_files {
-        for file in &walk.files {
-            if file.meta.is_world_writable() {
-                ww_files.push(format!(
-                    "{} (file, mode {:04o}, world-writable)",
-                    file.path,
-                    file.meta.perm_bits()
-                ));
-            }
+        for file in &walk.world_writable_files {
+            ww_files.push(format!(
+                "{} (file, mode {:04o}, world-writable)",
+                file.path,
+                file.meta.perm_bits()
+            ));
         }
     }
 
     let mut ww_dirs_no_sticky = Vec::new();
     if spec.check_dirs_without_sticky {
-        for dir in &walk.dirs {
-            if dir.meta.is_world_writable() && !dir.meta.has_sticky_bit() {
-                ww_dirs_no_sticky.push(format!(
-                    "{} (dir, mode {:04o}, world-writable without sticky bit)",
-                    dir.path,
-                    dir.meta.perm_bits()
-                ));
-            }
+        for dir in &walk.world_writable_dirs_no_sticky {
+            ww_dirs_no_sticky.push(format!(
+                "{} (dir, mode {:04o}, world-writable without sticky bit)",
+                dir.path,
+                dir.meta.perm_bits()
+            ));
         }
     }
 
@@ -92,8 +88,7 @@ pub fn evaluate(spec: &WorldWritableCheck, view: &dyn SystemView) -> CheckOutcom
         expected,
         format!(
             "scanned {} file(s) and {} dir(s): no insecure world-writable entries",
-            walk.files.len(),
-            walk.dirs.len()
+            walk.files_scanned, walk.dirs_scanned
         ),
     )
 }

@@ -1,6 +1,6 @@
 [package]
 name = "manis"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Declarative, zero-dependency Linux hardening audit CLI mapped to CIS Benchmarks, ANSSI-BP-028, and NIST SP 800-53."
 license = "Apache-2.0"

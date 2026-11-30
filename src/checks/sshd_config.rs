@@ -211,20 +211,13 @@ fn eval_sshd_param(param: &SshdParam, actual: &str) -> bool {
             let Some(max) = param.value.as_deref().and_then(|s| s.parse::<i64>().ok()) else {
                 return false;
             };
-            let Ok(cur) = actual.parse::<i64>() else {
+            let Some(cur) = parse_sshd_int_or_duration(actual) else {
                 return false;
             };
             let min_ok = param.min_value.is_none_or(|min| cur >= min);
             min_ok && cur <= max
         }
-        SshdOp::Ge => {
-            let Some(min) = param.value.as_deref().and_then(|s| s.parse::<i64>().ok()) else {
-                return false;
-            };
-            actual.parse::<i64>().is_ok_and(|cur| cur >= min)
-        }
         SshdOp::In => param.values.iter().any(|v| actual.eq_ignore_ascii_case(v)),
-        SshdOp::NotIn => !param.values.iter().any(|v| actual.eq_ignore_ascii_case(v)),
         SshdOp::Present => !actual.is_empty() && !actual.eq_ignore_ascii_case("none"),
         SshdOp::SubsetOf => {
             let items: Vec<&str> = actual
@@ -243,6 +236,44 @@ fn eval_sshd_param(param: &SshdParam, actual: &str) -> bool {
     }
 }
 
+/// Parses an integer or OpenSSH `convtime` duration (`60s`, `1m`, `1m30s`, `2h`, `1d`, `1w`)
+/// into seconds.
+fn parse_sshd_int_or_duration(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(plain) = trimmed.parse::<i64>() {
+        return Some(plain);
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total: i64 = 0;
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            continue;
+        }
+        if digits.is_empty() {
+            return None;
+        }
+        let unit: i64 = match ch.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3_600,
+            'd' => 86_400,
+            'w' => 604_800,
+            _ => return None,
+        };
+        let n = digits.parse::<i64>().ok()?;
+        digits.clear();
+        total = total.checked_add(n.checked_mul(unit)?)?;
+    }
+    if !digits.is_empty() {
+        total = total.checked_add(digits.parse::<i64>().ok()?)?;
+    }
+    Some(total)
+}
+
 fn format_expected(param: &SshdParam) -> String {
     match param.op {
         SshdOp::Eq => format!("= {}", param.value.as_deref().unwrap_or("")),
@@ -250,9 +281,7 @@ fn format_expected(param: &SshdParam) -> String {
             Some(min) => format!("in [{min}..={}]", param.value.as_deref().unwrap_or("")),
             None => format!("<= {}", param.value.as_deref().unwrap_or("")),
         },
-        SshdOp::Ge => format!(">= {}", param.value.as_deref().unwrap_or("")),
         SshdOp::In => format!("in [{}]", param.values.join(", ")),
-        SshdOp::NotIn => format!("not in [{}]", param.values.join(", ")),
         SshdOp::Present => "configured (non-'none')".to_string(),
         SshdOp::SubsetOf => format!("subset of [{}]", param.values.join(", ")),
     }
@@ -403,5 +432,41 @@ mod tests {
         };
         // First match wins: the symlinked drop-in, included first, sets `yes`.
         assert_eq!(evaluate(&spec, &view).status, Status::Fail);
+    }
+
+    #[test]
+    fn accepts_openssh_duration_suffixes_for_login_grace_time() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc/ssh")).expect("mkdir");
+        let spec = SshdConfigCheck {
+            file: "/etc/ssh/sshd_config".to_string(),
+            params: vec![SshdParam {
+                key: "LoginGraceTime".to_string(),
+                op: SshdOp::Le,
+                value: Some("60".to_string()),
+                min_value: Some(1),
+                values: Vec::new(),
+            }],
+        };
+
+        for ok_val in ["60", "60s", "1m", "45s"] {
+            fs::write(
+                dir.path().join("etc/ssh/sshd_config"),
+                format!("LoginGraceTime {ok_val}\n"),
+            )
+            .expect("write");
+            let view = RootFsSystemView::from_root(dir.path()).expect("view");
+            assert_eq!(evaluate(&spec, &view).status, Status::Pass, "{ok_val}");
+        }
+
+        for bad_val in ["0", "2m", "1m30s", "invalid"] {
+            fs::write(
+                dir.path().join("etc/ssh/sshd_config"),
+                format!("LoginGraceTime {bad_val}\n"),
+            )
+            .expect("write");
+            let view = RootFsSystemView::from_root(dir.path()).expect("view");
+            assert_eq!(evaluate(&spec, &view).status, Status::Fail, "{bad_val}");
+        }
     }
 }

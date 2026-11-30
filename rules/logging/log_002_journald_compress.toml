@@ -18,7 +18,7 @@ nist = ["AU-4"]
 
 [check]
 type = "file_content"
-mode = "regex"
-match_mode = "any_line"
+mode = "key_value_bound"
 paths = ["/etc/systemd/journald.conf", "/etc/systemd/journald.conf.d/*.conf"]
-pattern = '^Compress\s*=\s*yes\b'
+key = "Compress"
+allowed_values = ["yes"]
